@@ -1,0 +1,32 @@
+# Optional: generate COMPLETE HarfBuzz bindings instead of the hand-written
+# subset in lib/src/harfbuzz_bindings.dart.
+#
+# This package ships hand-written bindings for the core shaping API so it builds
+# with no extra tooling. ffigen needs LLVM/libclang installed
+# (https://pub.dev/packages/ffigen#installing-llvm). Once LLVM is available run:
+#
+#   dart run ffigen --config ffigen.yaml
+#
+# and adapt the high-level API (lib/src/harfbuzz_font.dart) to the generated
+# symbols as needed.
+name: HarfBuzzFullBindings
+description: |
+  Full bindings for the vendored HarfBuzz C headers (src/harfbuzz/src/hb.h).
+output: 'lib/src/harfbuzz_full_bindings_generated.dart'
+headers:
+  entry-points:
+    - 'src/harfbuzz/src/hb.h'
+  include-directives:
+    - 'src/harfbuzz/src/hb*.h'
+functions:
+  include:
+    - 'hb_.*'
+structs:
+  include:
+    - 'hb_.*'
+enums:
+  include:
+    - 'hb_.*'
+comments:
+  style: any
+  length: full

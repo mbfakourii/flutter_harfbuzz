@@ -1,0 +1,41 @@
+name: flutter_harfbuzz_example
+description: "Demonstrates how to use the flutter_harfbuzz plugin"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  flutter_harfbuzz:
+    path: ../
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/fonts/Vazirmatn-Regular.ttf
+    - assets/fonts/arial.ttf
+    - assets/fonts/times.ttf
+    - assets/fonts/tahoma.ttf
+
+  fonts:
+    - family: Vazirmatn
+      fonts:
+        - asset: assets/fonts/Vazirmatn-Regular.ttf
+    - family: Arial
+      fonts:
+        - asset: assets/fonts/arial.ttf
+    - family: Times
+      fonts:
+        - asset: assets/fonts/times.ttf
+    - family: Tahoma
+      fonts:
+        - asset: assets/fonts/tahoma.ttf
