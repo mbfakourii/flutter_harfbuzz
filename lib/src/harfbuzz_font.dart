@@ -44,6 +44,22 @@ class HarfBuzzFont {
   final ffi.Pointer<hb_font_t> _font;
   bool _disposed = false;
 
+  /// Target path written by the reused draw-func callbacks in [getGlyphPath].
+  ui.Path? _drawTarget;
+
+  ffi.Pointer<hb_draw_funcs_t>? _drawFuncs;
+  ffi.NativeCallable<hb_draw_move_to_func_t>? _moveCallable;
+  ffi.NativeCallable<hb_draw_line_to_func_t>? _lineCallable;
+  ffi.NativeCallable<hb_draw_quadratic_to_func_t>? _quadCallable;
+  ffi.NativeCallable<hb_draw_cubic_to_func_t>? _cubicCallable;
+  ffi.NativeCallable<hb_draw_close_path_func_t>? _closeCallable;
+
+  /// Glyph outlines keyed by glyph id at the current scale. Cleared whenever
+  /// [setScale] changes the output scale.
+  final Map<int, ui.Path> _pathCache = {};
+  int? _pathCacheScaleX;
+  int? _pathCacheScaleY;
+
   /// Loads a font from in-memory bytes (e.g. a TTF/OTF read from an asset).
   ///
   /// [faceIndex] selects a face inside a font collection (`.ttc`); use 0 for a
@@ -139,13 +155,19 @@ class HarfBuzzFont {
     return HarfBuzzFont.fromBytes(bytes, faceIndex: faceIndex);
   }
 
-  /// Loads the plugin's bundled default font (Noto Sans).
+  /// Loads a usable default font for shaping.
   ///
-  /// This always works without adding fonts to your app's pubspec — useful for
-  /// quick experiments and Latin text.
+  /// Prefers the plugin's bundled Noto Sans when that asset is present;
+  /// otherwise falls back to the first non-icon family in the app's
+  /// [FontManifest.json] (typically Roboto when `uses-material-design: true`).
   static Future<HarfBuzzFont> loadDefault({int faceIndex = 0}) async {
-    final bytes = await FlutterFontResolver.loadBundledDefaultBytes();
-    return HarfBuzzFont.fromBytes(bytes, faceIndex: faceIndex);
+    try {
+      final bytes = await FlutterFontResolver.loadBundledDefaultBytes();
+      return HarfBuzzFont.fromBytes(bytes, faceIndex: faceIndex);
+    } on Object {
+      final bytes = await FlutterFontResolver.loadFlutterDefaultBytes();
+      return HarfBuzzFont.fromBytes(bytes, faceIndex: faceIndex);
+    }
   }
 
   /// Loads a font family registered in the app's [FontManifest.json].
@@ -254,6 +276,11 @@ class HarfBuzzFont {
   /// precision.
   void setScale(int xScale, int yScale) {
     _checkAlive();
+    if (_pathCacheScaleX != xScale || _pathCacheScaleY != yScale) {
+      _pathCache.clear();
+      _pathCacheScaleX = xScale;
+      _pathCacheScaleY = yScale;
+    }
     hb.fontSetScale(_font, xScale, yScale);
   }
 
@@ -386,11 +413,15 @@ class HarfBuzzFont {
       hb.shape(_font, buffer, featuresPtr, featureCount);
 
       var lineHeight = 0.0;
+      var ascender = 0.0;
+      var descender = 0.0;
       final extentsPtr = malloc<hb_font_extents_t>();
       try {
         final ok = hb.fontGetHExtents(_font, extentsPtr);
         if (ok != 0) {
           final extents = extentsPtr.ref;
+          ascender = extents.ascender.toDouble();
+          descender = extents.descender.toDouble();
           lineHeight = (extents.ascender - extents.descender + extents.line_gap)
               .toDouble();
           if (style?.height != null) {
@@ -429,6 +460,8 @@ class HarfBuzzFont {
         glyphs: glyphs,
         direction: Direction.fromValue(hb.bufferGetDirection(buffer)),
         lineHeight: lineHeight,
+        ascender: ascender,
+        descender: descender,
       );
     } finally {
       hb.bufferDestroy(buffer);
@@ -495,6 +528,8 @@ class HarfBuzzFont {
 
     final glyphs = <ShapedGlyph>[];
     var lineHeight = 0.0;
+    var ascender = 0.0;
+    var descender = 0.0;
 
     for (final run in visualRuns) {
       final runText = text.substring(run.start, run.end);
@@ -505,7 +540,11 @@ class HarfBuzzFont {
         features: features,
         style: style,
       );
-      if (lineHeight == 0.0) lineHeight = runResult.lineHeight;
+      if (lineHeight == 0.0) {
+        lineHeight = runResult.lineHeight;
+        ascender = runResult.ascender;
+        descender = runResult.descender;
+      }
 
       // Clusters from HarfBuzz are byte offsets within the run's substring;
       // shift them so they point back into the original string.
@@ -528,6 +567,8 @@ class HarfBuzzFont {
       glyphs: glyphs,
       direction: paragraphLevel.isOdd ? Direction.rtl : Direction.ltr,
       lineHeight: lineHeight,
+      ascender: ascender,
+      descender: descender,
     );
   }
 
@@ -535,9 +576,32 @@ class HarfBuzzFont {
   ///
   /// The coordinates are in the font's current scale. By default, this is
   /// [unitsPerEm] (font design units).
+  ///
+  /// Paths are cached per glyph id for the current scale. Draw callbacks are
+  /// created once per font instance — calling this in a tight paint loop is
+  /// cheap after the first miss.
+  ///
+  /// Do not mutate the returned path; apply transforms on the [Canvas] instead.
   ui.Path getGlyphPath(int glyphId) {
     _checkAlive();
+    final cached = _pathCache[glyphId];
+    if (cached != null) return cached;
+
     final path = ui.Path();
+    _ensureDrawFuncs();
+    _drawTarget = path;
+    try {
+      hb.fontDrawGlyph(_font, glyphId, _drawFuncs!, ffi.nullptr);
+    } finally {
+      _drawTarget = null;
+    }
+
+    _pathCache[glyphId] = path;
+    return path;
+  }
+
+  void _ensureDrawFuncs() {
+    if (_drawFuncs != null) return;
 
     // HarfBuzz uses a Y-up coordinate system (standard for fonts), but
     // Flutter/Skia uses Y-down. We flip the Y coordinates here so the
@@ -550,7 +614,7 @@ class HarfBuzzFont {
       double y,
       ffi.Pointer<ffi.Void> userData,
     ) {
-      path.moveTo(x, -y);
+      _drawTarget!.moveTo(x, -y);
     }
 
     void lineTo(
@@ -561,7 +625,7 @@ class HarfBuzzFont {
       double y,
       ffi.Pointer<ffi.Void> userData,
     ) {
-      path.lineTo(x, -y);
+      _drawTarget!.lineTo(x, -y);
     }
 
     void quadraticTo(
@@ -574,7 +638,7 @@ class HarfBuzzFont {
       double y,
       ffi.Pointer<ffi.Void> userData,
     ) {
-      path.quadraticBezierTo(cx, -cy, x, -y);
+      _drawTarget!.quadraticBezierTo(cx, -cy, x, -y);
     }
 
     void cubicTo(
@@ -589,7 +653,7 @@ class HarfBuzzFont {
       double y,
       ffi.Pointer<ffi.Void> userData,
     ) {
-      path.cubicTo(c1x, -c1y, c2x, -c2y, x, -y);
+      _drawTarget!.cubicTo(c1x, -c1y, c2x, -c2y, x, -y);
     }
 
     void closePath(
@@ -598,72 +662,81 @@ class HarfBuzzFont {
       ffi.Pointer<hb_draw_state_t> st,
       ffi.Pointer<ffi.Void> userData,
     ) {
-      path.close();
+      _drawTarget!.close();
     }
 
-    final moveCallable =
+    _moveCallable =
         ffi.NativeCallable<hb_draw_move_to_func_t>.isolateLocal(moveTo);
-    final lineCallable =
+    _lineCallable =
         ffi.NativeCallable<hb_draw_line_to_func_t>.isolateLocal(lineTo);
-    final quadCallable =
+    _quadCallable =
         ffi.NativeCallable<hb_draw_quadratic_to_func_t>.isolateLocal(
           quadraticTo,
         );
-    final cubicCallable =
+    _cubicCallable =
         ffi.NativeCallable<hb_draw_cubic_to_func_t>.isolateLocal(cubicTo);
-    final closeCallable =
+    _closeCallable =
         ffi.NativeCallable<hb_draw_close_path_func_t>.isolateLocal(closePath);
 
     final dfuncs = hb.drawFuncsCreate();
-    try {
-      hb.drawFuncsSetMoveToFunc(
-        dfuncs,
-        moveCallable.nativeFunction,
-        ffi.nullptr,
-        ffi.nullptr,
-      );
-      hb.drawFuncsSetLineToFunc(
-        dfuncs,
-        lineCallable.nativeFunction,
-        ffi.nullptr,
-        ffi.nullptr,
-      );
-      hb.drawFuncsSetQuadraticToFunc(
-        dfuncs,
-        quadCallable.nativeFunction,
-        ffi.nullptr,
-        ffi.nullptr,
-      );
-      hb.drawFuncsSetCubicToFunc(
-        dfuncs,
-        cubicCallable.nativeFunction,
-        ffi.nullptr,
-        ffi.nullptr,
-      );
-      hb.drawFuncsSetClosePathFunc(
-        dfuncs,
-        closeCallable.nativeFunction,
-        ffi.nullptr,
-        ffi.nullptr,
-      );
+    hb.drawFuncsSetMoveToFunc(
+      dfuncs,
+      _moveCallable!.nativeFunction,
+      ffi.nullptr,
+      ffi.nullptr,
+    );
+    hb.drawFuncsSetLineToFunc(
+      dfuncs,
+      _lineCallable!.nativeFunction,
+      ffi.nullptr,
+      ffi.nullptr,
+    );
+    hb.drawFuncsSetQuadraticToFunc(
+      dfuncs,
+      _quadCallable!.nativeFunction,
+      ffi.nullptr,
+      ffi.nullptr,
+    );
+    hb.drawFuncsSetCubicToFunc(
+      dfuncs,
+      _cubicCallable!.nativeFunction,
+      ffi.nullptr,
+      ffi.nullptr,
+    );
+    hb.drawFuncsSetClosePathFunc(
+      dfuncs,
+      _closeCallable!.nativeFunction,
+      ffi.nullptr,
+      ffi.nullptr,
+    );
+    _drawFuncs = dfuncs;
+  }
 
-      hb.fontDrawGlyph(_font, glyphId, dfuncs, ffi.nullptr);
-    } finally {
+  void _disposeDrawFuncs() {
+    final dfuncs = _drawFuncs;
+    if (dfuncs != null) {
       hb.drawFuncsDestroy(dfuncs);
-      moveCallable.close();
-      lineCallable.close();
-      quadCallable.close();
-      cubicCallable.close();
-      closeCallable.close();
+      _drawFuncs = null;
     }
-
-    return path;
+    _moveCallable?.close();
+    _lineCallable?.close();
+    _quadCallable?.close();
+    _cubicCallable?.close();
+    _closeCallable?.close();
+    _moveCallable = null;
+    _lineCallable = null;
+    _quadCallable = null;
+    _cubicCallable = null;
+    _closeCallable = null;
+    _drawTarget = null;
+    _pathCache.clear();
   }
 
   /// Releases the native font and face. Safe to call more than once.
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _disposeDrawFuncs();
     hb.fontDestroy(_font);
     hb.faceDestroy(_face);
   }

@@ -93,6 +93,8 @@ class ShapeResult {
     required this.glyphs,
     required this.direction,
     this.lineHeight = 0,
+    this.ascender = 0,
+    this.descender = 0,
   });
 
   /// The shaped glyphs, in visual order.
@@ -104,6 +106,15 @@ class ShapeResult {
   /// The suggested line height (ascender - descender + line gap) in the same
   /// units as glyph advances.
   final double lineHeight;
+
+  /// Distance from the baseline to the top of the line box (positive), in the
+  /// same units as glyph advances. Use as the Y origin when drawing glyph
+  /// paths whose baseline sits at y = 0.
+  final double ascender;
+
+  /// Distance from the baseline to the bottom of the line box. HarfBuzz reports
+  /// this as a negative number in design units; after scaling it stays <= 0.
+  final double descender;
 
   /// Number of glyphs in the run.
   int get length => glyphs.length;
